@@ -529,11 +529,18 @@ func (d *device) AppKill(pid int) (err error) {
 	return instruments.AppKill(pid)
 }
 
+var appRunningProcessesMu sync.Mutex
+
 func (d *device) AppRunningProcesses() (processes []Process, err error) {
+	// iOS 17+ RSD 隧道上并发 ConnectInstruments + runningProcesses 会互相拖死到 30s 超时。
+	appRunningProcessesMu.Lock()
+	defer appRunningProcessesMu.Unlock()
 	instruments, err := d.instrumentsService()
 	if err != nil {
 		return nil, err
 	}
+	// 每次新建连接：用完必须关，否则隧道上堆积半开 Instruments。
+	defer instruments.Close()
 	return instruments.AppRunningProcesses()
 }
 
