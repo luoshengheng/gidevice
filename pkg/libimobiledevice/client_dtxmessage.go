@@ -234,18 +234,38 @@ func (c *dtxMessageClient) ReceiveDTXMessage() (result *DTXMessageResult, err er
 		c.callbackMap[_unregistered](*result)
 	}
 
+	// iOS 17+ dtservicehub 常把首包 _notifyOfPublishedCapabilities: 标成 ExpectsReply=1。
+	// 旧逻辑只走 ACK、不进 resultMap，导致 Connection() 死等 30s；go-ios 是异步收、不阻塞握手。
+	if ok && sObj == "_notifyOfPublishedCapabilities:" {
+		c.mu.Lock()
+		c.resultMap[sObj] = result
+		if len(result.Aux) > 0 {
+			if caps, ok := result.Aux[0].(map[string]interface{}); ok {
+				for k, v := range caps {
+					switch n := v.(type) {
+					case uint64:
+						c.publishedChannels[k] = int32(n)
+					case int64:
+						c.publishedChannels[k] = int32(n)
+					case uint32:
+						c.publishedChannels[k] = int32(n)
+					case int32:
+						c.publishedChannels[k] = n
+					case int:
+						c.publishedChannels[k] = int32(n)
+					}
+				}
+			}
+		}
+		c.mu.Unlock()
+	}
+
 	if needToReply != nil {
 		go func() { c.toReply <- needToReply }()
-	} else {
-		var sk interface{} = header.Identifier
-
-		if ok && sObj == "_notifyOfPublishedCapabilities:" {
-			sk = "_notifyOfPublishedCapabilities:"
-		}
+	} else if !(ok && sObj == "_notifyOfPublishedCapabilities:") {
 		c.mu.Lock()
-		c.resultMap[sk] = result
+		c.resultMap[header.Identifier] = result
 		c.mu.Unlock()
-
 	}
 
 	return
@@ -286,21 +306,48 @@ func (c *dtxMessageClient) Connection() (publishedChannels map[string]int32, err
 		return nil, fmt.Errorf("connection send: %w", err)
 	}
 
-	var result *DTXMessageResult
-	if result, err = c.GetResult(selector); err != nil {
-		return nil, fmt.Errorf("connection receive: %w", err)
+	// RSD/dtservicehub：对端常先推送 notify（ExpectsReply=1），再或根本不按「请求-响应」回包。
+	// 短暂等待已收到的 capabilities；超时也放行（对齐 go-ios，不阻塞开通道）。
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		c.mu.Lock()
+		if v, ok := c.resultMap[selector]; ok {
+			delete(c.resultMap, selector)
+			if len(c.publishedChannels) == 0 && len(v.Aux) > 0 {
+				if caps, ok := v.Aux[0].(map[string]interface{}); ok {
+					for k, val := range caps {
+						switch n := val.(type) {
+						case uint64:
+							c.publishedChannels[k] = int32(n)
+						case int64:
+							c.publishedChannels[k] = int32(n)
+						case uint32:
+							c.publishedChannels[k] = int32(n)
+						case int32:
+							c.publishedChannels[k] = n
+						case int:
+							c.publishedChannels[k] = int32(n)
+						}
+					}
+				}
+			}
+			out := c.publishedChannels
+			c.mu.Unlock()
+			return out, nil
+		}
+		if len(c.publishedChannels) > 0 {
+			out := c.publishedChannels
+			c.mu.Unlock()
+			return out, nil
+		}
+		c.mu.Unlock()
+		time.Sleep(50 * time.Millisecond)
 	}
 
-	if result.Obj.(string) != "_notifyOfPublishedCapabilities:" {
-		return nil, fmt.Errorf("connection: response mismatch: %s", result.Obj)
-	}
-
-	aux := result.Aux[0].(map[string]interface{})
-	for k, v := range aux {
-		c.publishedChannels[k] = int32(v.(uint64))
-	}
-
-	return c.publishedChannels, nil
+	c.mu.Lock()
+	out := c.publishedChannels
+	c.mu.Unlock()
+	return out, nil
 }
 
 func (c *dtxMessageClient) MakeChannel(channel string) (id uint32, err error) { //modified
