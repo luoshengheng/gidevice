@@ -501,6 +501,11 @@ func (c *lockdown) CrashReportMoverService() (crashReportMover CrashReportMover,
 	return
 }
 
+// startServiceConn starts a lockdown service and returns the raw InnerConn (used by iOS17 tunnel).
+func (c *lockdown) startServiceConn(serviceName string) (InnerConn, error) {
+	return c._startService(serviceName, nil)
+}
+
 func (c *lockdown) _startService(serviceName string, escrowBag []byte) (innerConn InnerConn, err error) {
 	if err = c.handshake(); err != nil {
 		return nil, err

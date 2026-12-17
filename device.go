@@ -7,10 +7,12 @@ import (
 	"fmt"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/electricbubble/gidevice/pkg/ios17"
 	"github.com/electricbubble/gidevice/pkg/ipa"
 	"github.com/electricbubble/gidevice/pkg/libimobiledevice"
 	"github.com/electricbubble/gidevice/pkg/nskeyedarchiver"
@@ -48,6 +50,9 @@ type device struct {
 	springBoard       SpringBoard
 	crashReportMover  CrashReportMover
 	pcapd             Pcapd
+
+	// ios17Session is set by PrepareIOS17; enables Instruments over RSD tunnel.
+	ios17Session *ios17.Session
 }
 
 func (d *device) GetLockdown() (lockdown *lockdown, err error) {
@@ -60,11 +65,87 @@ func (d *device) GetLockdown() (lockdown *lockdown, err error) {
 }
 
 func (d *device) InstrumentsService() (instruments Instruments, err error) {
-	lockdown, err := d.GetLockdown()
-	if err == nil {
-		return lockdown.InstrumentsService()
+	return d.instrumentsService()
+}
+
+func (d *device) usesIOS17Instruments() bool {
+	if d.ios17Session != nil {
+		return true
 	}
-	return nil, err
+	ld, err := d.GetLockdown()
+	if err != nil {
+		return false
+	}
+	ver, err := ld._getProductVersion()
+	if err != nil || len(ver) == 0 {
+		return false
+	}
+	return DeviceVersion(ver...) >= DeviceVersion(17, 0, 0)
+}
+
+// PrepareIOS17 mounts Personalized DDI if needed, starts an RSD tunnel, and stores the session.
+// iOS 17.4+ uses the lockdown CoreDeviceProxy userspace tunnel.
+// iOS 17.0-17.3 uses remote pairing over the device network interface (root, and remoted stopped on macOS).
+func (d *device) PrepareIOS17() error {
+	if err := d.ensurePersonalizedDDI(); err != nil {
+		return err
+	}
+	ld, err := d.GetLockdown()
+	if err != nil {
+		return fmt.Errorf("PrepareIOS17: lockdown: %w", err)
+	}
+	ver, err := ld._getProductVersion()
+	if err != nil {
+		return fmt.Errorf("PrepareIOS17: ProductVersion: %w", err)
+	}
+	productVersion := formatProductVersion(ver)
+	if productVersion == "" {
+		return fmt.Errorf("PrepareIOS17: empty ProductVersion")
+	}
+	openService := func(serviceName string) (libimobiledevice.InnerConn, error) {
+		ld, err := d.GetLockdown()
+		if err != nil {
+			return nil, err
+		}
+		return ld.startServiceConn(serviceName)
+	}
+	session, err := ios17.Prepare(context.Background(), d.properties.SerialNumber, productVersion, openService)
+	if err != nil {
+		return err
+	}
+	if d.ios17Session != nil {
+		_ = d.ios17Session.Close()
+	}
+	d.ios17Session = session
+	return nil
+}
+
+// ClearIOS17 tears down the embedded tunnel/RSD session.
+func (d *device) ClearIOS17() {
+	if d.ios17Session != nil {
+		_ = d.ios17Session.Close()
+		d.ios17Session = nil
+	}
+	d.instruments = nil
+}
+
+func (d *device) instrumentsServiceIOS17() (Instruments, error) {
+	if d.ios17Session == nil {
+		if err := d.PrepareIOS17(); err != nil {
+			return nil, fmt.Errorf("Instruments on iOS 17+ needs tunnel/RSD: %w", err)
+		}
+	}
+	innerConn, err := d.ios17Session.ConnectInstruments()
+	if err != nil {
+		return nil, err
+	}
+	client := libimobiledevice.NewInstrumentsClient(innerConn)
+	instruments := newInstruments(client)
+	if err = instruments.notifyOfPublishedCapabilities(); err != nil {
+		instruments.Close()
+		return nil, err
+	}
+	return instruments, nil
 }
 
 func (d *device) DiagnosticsRelayService() (diagnostics DiagnosticsRelay, err error) {
@@ -258,11 +339,82 @@ func (d *device) Images(imgType ...string) (imageSignatures [][]byte, err error)
 }
 
 func (d *device) MountDeveloperDiskImage(dmgPath string, signaturePath string) (err error) {
+	if d.usesIOS17Instruments() || d.productVersionAtLeast(17, 0, 0) {
+		return fmt.Errorf("iOS 17+ requires Personalized Developer Disk Image; use MountPersonalizedDeveloperDiskImage / PrepareIOS17 (classic .dmg+.signature mount is unsupported)")
+	}
 	if _, err = d.imageMounterService(); err != nil {
 		return err
 	}
 	devImgPath := "/private/var/mobile/Media/PublicStaging/staging.dimage"
 	return d.imageMounter.UploadImageAndMount("Developer", devImgPath, dmgPath, signaturePath)
+}
+
+func formatProductVersion(parts []int) string {
+	if len(parts) == 0 {
+		return ""
+	}
+	s := make([]string, len(parts))
+	for i, n := range parts {
+		s[i] = strconv.Itoa(n)
+	}
+	return strings.Join(s, ".")
+}
+
+func (d *device) productVersionAtLeast(maj, min, patch int) bool {
+	ld, err := d.GetLockdown()
+	if err != nil {
+		return false
+	}
+	ver, err := ld._getProductVersion()
+	if err != nil || len(ver) == 0 {
+		return false
+	}
+	return DeviceVersion(ver...) >= DeviceVersion(maj, min, patch)
+}
+
+// ensurePersonalizedDDI downloads and mounts Personalized DDI when needed.
+func (d *device) ensurePersonalizedDDI() error {
+	err := d.MountPersonalizedDeveloperDiskImage("")
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "already") || strings.Contains(msg, "AlreadyMounted") || strings.Contains(msg, "ImagePresent") {
+		return nil
+	}
+	if strings.Contains(msg, "DeviceLocked") || strings.Contains(msg, "PasswordProtected") ||
+		strings.Contains(msg, "Developer mode is not enabled") || strings.Contains(msg, "ImageMountFailed") {
+		_ = d.RevealDeveloperMode()
+		return fmt.Errorf("personalized DDI mount failed: unlock the device and enable Developer Mode (设置 → 隐私与安全性 → 开发者模式), then reboot if prompted: %w", err)
+	}
+	// Continue: DDI may already be mounted; CoreDeviceProxy will fail clearly if not.
+	debugLog("personalized DDI mount: " + msg)
+	return nil
+}
+
+// MountPersonalizedDeveloperDiskImage mounts an iOS 17+ Personalized DDI.
+// If restoreDir is empty, downloads the universal image under ~/.gidevice/ddi.
+func (d *device) MountPersonalizedDeveloperDiskImage(restoreDir string) error {
+	return ios17.MountPersonalized(restoreDir, func(service string) (libimobiledevice.InnerConn, error) {
+		ld, err := d.GetLockdown()
+		if err != nil {
+			return nil, err
+		}
+		return ld.startServiceConn(service)
+	}, func(domain, key string) (interface{}, error) {
+		return d.GetValue(domain, key)
+	})
+}
+
+// RevealDeveloperMode exposes the Developer Mode toggle in Settings (AMFI action 0).
+func (d *device) RevealDeveloperMode() error {
+	return ios17.RevealDeveloperMode(func(service string) (libimobiledevice.InnerConn, error) {
+		ld, err := d.GetLockdown()
+		if err != nil {
+			return nil, err
+		}
+		return ld.startServiceConn(service)
+	})
 }
 
 func (d *device) screenshotService() (screenshot Screenshot, err error) {
@@ -348,52 +500,57 @@ func (d *device) InstallationProxyLookup(opts ...InstallationProxyOption) (looku
 }
 
 func (d *device) instrumentsService() (instruments Instruments, err error) {
-	if d.instruments != nil {
-		return d.instruments, nil
+	// Do not cache Instruments clients. Callers (e.g. loadDeviceSupport) may Close() a
+	// probe connection; returning that dead cached client breaks AppRunningProcesses /
+	// sysmontap with "use of closed network connection" on both pre-17 and iOS 17+.
+	if d.usesIOS17Instruments() {
+		return d.instrumentsServiceIOS17()
 	}
 	if _, err = d.lockdownService(); err != nil {
 		return nil, err
 	}
-	if d.instruments, err = d.lockdown.InstrumentsService(); err != nil {
-		return nil, err
-	}
-	instruments = d.instruments
+	instruments, err = d.lockdown.InstrumentsService()
 	return
 }
 
 func (d *device) AppLaunch(bundleID string, opts ...AppLaunchOption) (pid int, err error) {
-	if _, err = d.instrumentsService(); err != nil {
+	instruments, err := d.instrumentsService()
+	if err != nil {
 		return 0, err
 	}
-	return d.instruments.AppLaunch(bundleID, opts...)
+	return instruments.AppLaunch(bundleID, opts...)
 }
 
 func (d *device) AppKill(pid int) (err error) {
-	if _, err = d.instrumentsService(); err != nil {
+	instruments, err := d.instrumentsService()
+	if err != nil {
 		return err
 	}
-	return d.instruments.AppKill(pid)
+	return instruments.AppKill(pid)
 }
 
 func (d *device) AppRunningProcesses() (processes []Process, err error) {
-	if _, err = d.instrumentsService(); err != nil {
+	instruments, err := d.instrumentsService()
+	if err != nil {
 		return nil, err
 	}
-	return d.instruments.AppRunningProcesses()
+	return instruments.AppRunningProcesses()
 }
 
 func (d *device) AppList(opts ...AppListOption) (apps []Application, err error) {
-	if _, err = d.instrumentsService(); err != nil {
+	instruments, err := d.instrumentsService()
+	if err != nil {
 		return nil, err
 	}
-	return d.instruments.AppList(opts...)
+	return instruments.AppList(opts...)
 }
 
 func (d *device) DeviceInfo() (devInfo *DeviceInfo, err error) {
-	if _, err = d.instrumentsService(); err != nil {
+	instruments, err := d.instrumentsService()
+	if err != nil {
 		return nil, err
 	}
-	return d.instruments.DeviceInfo()
+	return instruments.DeviceInfo()
 }
 
 func (d *device) testmanagerdService() (testmanagerd Testmanagerd, err error) {
@@ -713,7 +870,7 @@ func (d *device) XCTest(bundleID string, opts ...XCTestOption) (out <-chan strin
 		return _out, cancelFunc, err
 	}
 
-	if _, err = d.instrumentsService(); err != nil {
+	if d.instruments, err = d.instrumentsService(); err != nil {
 		return _out, cancelFunc, err
 	}
 

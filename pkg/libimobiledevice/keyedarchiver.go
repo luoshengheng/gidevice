@@ -11,6 +11,36 @@ import (
 
 const nsNull = "$null"
 
+// nsDictionaryKeyString stringifies NSDictionary keys. Energy samples use NSNumber PIDs.
+func nsDictionaryKeyString(key interface{}) string {
+	switch k := key.(type) {
+	case string:
+		return k
+	case uint64:
+		return strconv.FormatUint(k, 10)
+	case int64:
+		return strconv.FormatInt(k, 10)
+	case int:
+		return strconv.Itoa(k)
+	case uint:
+		return strconv.FormatUint(uint64(k), 10)
+	case uint32:
+		return strconv.FormatUint(uint64(k), 10)
+	case int32:
+		return strconv.FormatInt(int64(k), 10)
+	case float64:
+		// NSNumber integers sometimes decode as float64.
+		if k == float64(int64(k)) {
+			return strconv.FormatInt(int64(k), 10)
+		}
+		return strconv.FormatFloat(k, 'f', -1, 64)
+	case float32:
+		return nsDictionaryKeyString(float64(k))
+	default:
+		return fmt.Sprint(k)
+	}
+}
+
 func newKeyedArchiver() *KeyedArchiver {
 	return &KeyedArchiver{
 		Archiver: "NSKeyedArchiver",
@@ -204,14 +234,11 @@ func (ka *NSKeyedArchiver) convertValue(v interface{}) interface{} {
 			values := m["NS.objects"].([]interface{})
 
 			for i := 0; i < len(keys); i++ {
-				var keyValue string
-				key := ka.objRefVal[keys[i].(plist.UID)]
-				switch key.(type) {
-				case uint64:
-					keyValue = strconv.Itoa(int(key.(uint64)))
-					break
-				default:
-					keyValue = key.(string)
+				// Keys may be NSString or NSNumber (Energy PID maps). Always convert first.
+				keyConv := ka.convertValue(ka.objRefVal[keys[i].(plist.UID)])
+				keyValue := nsDictionaryKeyString(keyConv)
+				if keyValue == "" {
+					continue
 				}
 				val := ka.convertValue(ka.objRefVal[values[i].(plist.UID)])
 				ret[keyValue] = val
@@ -222,6 +249,15 @@ func (ka *NSKeyedArchiver) convertValue(v interface{}) interface{} {
 			values := m["NS.objects"].([]interface{})
 			for i := 0; i < len(values); i++ {
 				ret = append(ret, ka.convertValue(values[i]))
+			}
+			return ret
+		case "NSSet", "NSMutableSet":
+			// sysmonSystemAttributes / sysmonProcessAttributes 返回 NSSet。
+			ret := make([]interface{}, 0)
+			if raw, ok := m["NS.objects"].([]interface{}); ok {
+				for i := 0; i < len(raw); i++ {
+					ret = append(ret, ka.convertValue(raw[i]))
+				}
 			}
 			return ret
 		case NSMutableDataClass.Classes[0], NSDataClass.Classes[0]:
@@ -235,6 +271,24 @@ func (ka *NSKeyedArchiver) convertValue(v interface{}) interface{} {
 			err.NSDomain = ka.objRefVal[m["NSDomain"].(plist.UID)].(string)
 			err.NSUserInfo = ka.convertValue(ka.objRefVal[m["NSUserInfo"].(plist.UID)])
 			return *err
+		case "NSNull":
+			return nil
+		case "NSNumber":
+			// Prefer explicit number fields; fall back to any numeric payload key.
+			for _, key := range []string{"NS.number", "NS.intval", "NS.dblval", "NS.floatval"} {
+				if num, ok := m[key]; ok {
+					return ka.convertValue(num)
+				}
+			}
+			return m
+		case "DTSysmonTapMessage", "DTTapMessage", "DTActivityTraceTapMessage", "DTTapHeartbeatMessage", "DTTapStatusMessage", "DTKTraceTapMessage":
+			// Instruments tap payloads wrap the real sample in DTTapMessagePlist.
+			if ref, ok := m["DTTapMessagePlist"]; ok {
+				return ka.convertValue(ref)
+			}
+			return m
+		default:
+			return m
 		}
 	} else if uid, ok := v.(plist.UID); ok {
 		return ka.convertValue(ka.objRefVal[uid])

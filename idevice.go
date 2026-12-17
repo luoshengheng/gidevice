@@ -34,6 +34,14 @@ type Device interface {
 	Images(imgType ...string) (imageSignatures [][]byte, err error)
 	MountDeveloperDiskImage(dmgPath string, signaturePath string) (err error)
 
+	// PrepareIOS17 mounts Personalized DDI if needed and starts an RSD tunnel for iOS 17+ Instruments.
+	// iOS 17.4+ uses the lockdown CoreDeviceProxy userspace tunnel. iOS 17.0-17.3 uses remote pairing
+	// (device network interface, root, remoted stopped on macOS). See IOS17.md.
+	PrepareIOS17() error
+	ClearIOS17()
+	MountPersonalizedDeveloperDiskImage(restoreDir string) error
+	RevealDeveloperMode() error
+
 	screenshotService() (lockdown Screenshot, err error)
 	Screenshot() (raw *bytes.Buffer, err error)
 
@@ -226,8 +234,9 @@ type Pcapd interface {
 type DiagnosticsRelay interface {
 	Reboot() error
 	Shutdown() error
-	DumpBattery() (result interface{}, err error) //add
-	Close()                                       //add
+	DumpBattery() (result interface{}, err error)
+	IORegistryByClass(entryClass string) (result interface{}, err error)
+	Close()
 }
 
 type CrashReportMover interface {

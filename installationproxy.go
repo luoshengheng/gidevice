@@ -38,26 +38,41 @@ func (p *installationProxy) Browse(opts ...InstallationProxyOption) (currentList
 		return nil, err
 	}
 
-	var respPkt libimobiledevice.Packet
-	if respPkt, err = p.client.ReceivePacket(); err != nil {
-		return nil, err
-	}
-
-	var reply libimobiledevice.InstallationProxyBrowseResponse
-	if err = respPkt.Unmarshal(&reply); err != nil {
-		return nil, err
-	}
-
-	for reply.Status != "Complete" {
+	// Browse paginates: each chunk has CurrentIndex/CurrentAmount/CurrentList;
+	// the final packet has Status=Complete (often with an empty list). Older code
+	// only kept the last packet and dropped User apps that arrived earlier.
+	const maxChunks = 1000
+	chunks := 0
+	for {
+		var respPkt libimobiledevice.Packet
 		if respPkt, err = p.client.ReceivePacket(); err != nil {
 			return nil, err
 		}
+		var reply libimobiledevice.InstallationProxyBrowseResponse
 		if err = respPkt.Unmarshal(&reply); err != nil {
 			return nil, err
 		}
+		if len(reply.CurrentList) > 0 {
+			need := reply.CurrentIndex + len(reply.CurrentList)
+			if need > len(currentList) {
+				grown := make([]interface{}, need)
+				copy(grown, currentList)
+				currentList = grown
+			}
+			copy(currentList[reply.CurrentIndex:], reply.CurrentList)
+		}
+		if reply.Status == "Complete" {
+			break
+		}
+		chunks++
+		if chunks >= maxChunks {
+			return nil, fmt.Errorf("installation proxy Browse: exceeded %d chunks without Complete", maxChunks)
+		}
 	}
-
-	currentList = reply.CurrentList
+	// Trim trailing nils if any gap (should not happen on healthy devices).
+	for len(currentList) > 0 && currentList[len(currentList)-1] == nil {
+		currentList = currentList[:len(currentList)-1]
+	}
 	return
 }
 

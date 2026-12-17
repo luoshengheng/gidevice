@@ -20,6 +20,10 @@ const (
 
 var ocLock sync.Mutex
 
+// LastDTXObjectBytes retains the most recent DTX object payload (NSKeyedArchive).
+// Useful when decoding fails or NSNumber dictionary keys need special handling.
+var LastDTXObjectBytes []byte
+
 func newDtxMessageClient(innerConn InnerConn) *dtxMessageClient {
 	c := &dtxMessageClient{
 		innerConn:         innerConn,
@@ -208,6 +212,8 @@ func (c *dtxMessageClient) ReceiveDTXMessage() (result *DTXMessageResult, err er
 	}
 
 	if len(obj) > 0 {
+		// Keep last payload for diagnostics (e.g. Energy NSNumber-keyed dicts).
+		LastDTXObjectBytes = append([]byte(nil), obj...)
 		if unmarshalObj, err := NewNSKeyedArchiver().Unmarshal(obj); err != nil {
 			result.Obj = UnmarshalError{obj}
 		} else {

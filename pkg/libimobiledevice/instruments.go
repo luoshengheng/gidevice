@@ -3,6 +3,8 @@ package libimobiledevice
 const (
 	InstrumentsServiceName            = "com.apple.instruments.remoteserver"
 	InstrumentsSecureProxyServiceName = "com.apple.instruments.remoteserver.DVTSecureSocketProxy"
+	// InstrumentsRSDServiceName is used on iOS 17+ over the CoreDevice / RSD tunnel.
+	InstrumentsRSDServiceName = "com.apple.instruments.dtservicehub"
 )
 
 func NewInstrumentsClient(innerConn InnerConn) *InstrumentsClient {
