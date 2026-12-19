@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
-	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -65,6 +63,8 @@ type dtxMessageClient struct {
 
 	ctx        context.Context
 	cancelFunc context.CancelFunc
+
+	closeOnce sync.Once
 }
 
 func (c *dtxMessageClient) SendDTXMessage(selector string, aux []byte, channelCode uint32, expectsReply bool) (msgID uint32, err error) {
@@ -406,8 +406,7 @@ func (c *dtxMessageClient) GetResult(key interface{}) (*DTXMessageResult, error)
 }
 
 func (c *dtxMessageClient) Close() {
-	c.cancelFunc()
-	c.innerConn.Close()
+	c.closeConn()
 }
 
 func (c *dtxMessageClient) startReceive() {
@@ -417,17 +416,29 @@ func (c *dtxMessageClient) startReceive() {
 			case <-c.ctx.Done():
 				return
 			default:
-				if _, err := c.ReceiveDTXMessage(); err != nil {
-					debugLog(fmt.Sprintf("dtx: receive: %s", err))
-					if strings.Contains(err.Error(), io.EOF.Error()) {
-						c.cancelFunc()
-						c.callbackMap[_over](DTXMessageResult{})
-						break
-					}
-				}
+			}
+			if _, err := c.ReceiveDTXMessage(); err != nil {
+				debugLog(fmt.Sprintf("dtx: receive: %s", err))
+				// 读失败（EOF / broken pipe / 连接被回收）说明这条 DTX 通道已经死了：
+				// 必须立刻关掉底层连接并停掉接收循环。
+				// 旧实现只在 EOF 时 cancel，且从不 Close，会留下半开隧道并每秒空转读死套接字，
+				// 隧道不断堆积后设备侧对新的 Instruments 请求全部回 broken pipe。
+				c.closeConn()
+				c.callbackMap[_over](DTXMessageResult{})
+				return
 			}
 		}
 	}()
+}
+
+// closeConn 幂等地关闭底层连接并结束接收循环。
+func (c *dtxMessageClient) closeConn() {
+	c.closeOnce.Do(func() {
+		c.cancelFunc()
+		if c.innerConn != nil {
+			c.innerConn.Close()
+		}
+	})
 }
 
 func (c *dtxMessageClient) startWaitingForReply() {

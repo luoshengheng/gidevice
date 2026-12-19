@@ -31,6 +31,15 @@ type LockdownClient struct {
 	client *servicePacketClient
 }
 
+// Close 释放 lockdown 底层的 usbmux 隧道。
+// 旧实现没有 Close，设备对象每次重连都会把旧隧道丢掉不关，累积后 usbmuxd 拒绝新连接。
+func (c *LockdownClient) Close() {
+	if c == nil || c.client == nil || c.client.innerConn == nil {
+		return
+	}
+	c.client.innerConn.Close()
+}
+
 func (c *LockdownClient) NewBasicRequest(reqType RequestType) *LockdownBasicRequest {
 	return &LockdownBasicRequest{
 		Label:           BundleID,

@@ -30,8 +30,11 @@ func newLockdown(dev *device) *lockdown {
 }
 
 type lockdown struct {
-	umClient  *libimobiledevice.UsbmuxClient
-	client    *libimobiledevice.LockdownClient
+	umClient *libimobiledevice.UsbmuxClient
+	client   *libimobiledevice.LockdownClient
+	// mu 串行化这条 lockdown 连接上的请求。
+	// 连接现在被复用，多个业务同时 startService 会交错同一个 plist 通道，导致应答错配。
+	mu        sync.Mutex
 	sessionID string
 
 	dev        *device
@@ -393,6 +396,8 @@ func (c *lockdown) InstrumentsService() (instruments Instruments, err error) {
 	}
 
 	if err = instruments.notifyOfPublishedCapabilities(); err != nil {
+		// 握手失败要把这条服务隧道关掉，否则每条失败都会留下半开连接。
+		instruments.Close()
 		return nil, err
 	}
 	return
@@ -507,6 +512,59 @@ func (c *lockdown) startServiceConn(serviceName string) (InnerConn, error) {
 }
 
 func (c *lockdown) _startService(serviceName string, escrowBag []byte) (innerConn InnerConn, err error) {
+	// 设备级串行：多个指标并发开服务时，usbmuxd 会短暂拒绝/丢弃连接（broken pipe）。
+	// 重连会换掉 lockdown 对象，per-lockdown 的 mu 挡不住，所以这里用 device 级锁。
+	if c.dev != nil && c.dev.svcMu != nil {
+		c.dev.svcMu.Lock()
+		defer c.dev.svcMu.Unlock()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	// lockdown 的 session 结束后设备会关掉这条隧道，复用会拿到 EOF/broken pipe。
+	// 这里用「失败即重连一次」兜住：第一次可能踩在已死的连接上，重连后必然是新会话。
+	for attempt := 0; attempt < 2; attempt++ {
+		innerConn, err = c.startServiceOnce(serviceName, escrowBag)
+		if err == nil {
+			return innerConn, nil
+		}
+		if attempt == 0 && isConnError(err) {
+			if rerr := c.refreshConn(); rerr == nil {
+				continue
+			}
+		}
+		return nil, err
+	}
+	return nil, err
+}
+
+// refreshConn 丢掉当前 lockdown 隧道，重新建立一条并复用同一个 lockdown 对象。
+// 不走 lockdownService，避免在 _startService 的 device 级锁内重入。
+func (c *lockdown) refreshConn() (err error) {
+	ldLock.Lock()
+	defer ldLock.Unlock()
+	c.dev.closeLockdownLocked()
+	innerConn, err := c.dev.NewConnect(LockdownPort, 0)
+	if err != nil {
+		return err
+	}
+	client := libimobiledevice.NewLockdownClient(innerConn)
+	c.dev.lockdownClient = client
+	c.dev.lockdown = newLockdown(c.dev)
+	version, err := c.dev.lockdown._getProductVersion()
+	if err != nil {
+		c.dev.closeLockdownLocked()
+		return err
+	}
+	c.dev.lockdown.iOSVersion = version
+	c.dev.cachedIOSVersion = version
+	c.client = client
+	c.sessionID = ""
+	c.pairRecord = nil
+	c.iOSVersion = version
+	return nil
+}
+
+func (c *lockdown) startServiceOnce(serviceName string, escrowBag []byte) (innerConn InnerConn, err error) {
 	if err = c.handshake(); err != nil {
 		return nil, err
 	}
@@ -532,6 +590,7 @@ func (c *lockdown) _startService(serviceName string, escrowBag []byte) (innerCon
 
 	if enableSSL {
 		if err = innerConn.Handshake(c.iOSVersion, c.pairRecord); err != nil {
+			innerConn.Close()
 			return nil, err
 		}
 	}
@@ -539,6 +598,8 @@ func (c *lockdown) _startService(serviceName string, escrowBag []byte) (innerCon
 }
 
 func (c *lockdown) _getProductVersion() (version []int, err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.iOSVersion != nil {
 		return c.iOSVersion, nil
 	}

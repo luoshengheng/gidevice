@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"fmt"
+	"io"
 	"net"
 	"runtime"
 	"strconv"
@@ -317,8 +318,9 @@ func (c *safeConn) Write(data []byte) (err error) {
 		if sent, err = conn.Write(data[totalSent:]); err != nil {
 			return err
 		}
-		if sent == 0 {
-			return err
+		if sent <= 0 {
+			// Write 返回 (0, nil) 会让这里永远不前进、死循环拖住调用方。
+			return fmt.Errorf("write: %w", io.ErrShortWrite)
 		}
 		totalSent += sent
 	}
@@ -349,6 +351,11 @@ func (c *safeConn) Read(length int) (data []byte, err error) {
 }
 
 func (c *safeConn) Handshake(version []int, pairRecord *PairRecord) (err error) {
+	// 连接已经是 TLS 时直接复用：lockdown 的 session SSL 在 stopSession 后不会退化成明文，
+	// 再次 Handshake 会在裸 conn 上重新包一层 TLS，把已有连接写坏。
+	if c.sslConn != nil {
+		return nil
+	}
 	minVersion := uint16(tls.VersionTLS11)
 	maxVersion := uint16(tls.VersionTLS11)
 

@@ -28,6 +28,7 @@ func newDevice(client *libimobiledevice.UsbmuxClient, properties DevicePropertie
 	return &device{
 		umClient:   client,
 		properties: &properties,
+		svcMu:      &sync.Mutex{},
 	}
 }
 
@@ -53,13 +54,18 @@ type device struct {
 
 	// ios17Session is set by PrepareIOS17; enables Instruments over RSD tunnel.
 	ios17Session *ios17.Session
+
+	// svcMu 串行化「起服务」全过程：并发新建 usbmux 隧道会被设备侧丢弃（broken pipe）。
+	svcMu *sync.Mutex
+	// cachedIOSVersion 避免每次 InstrumentsService 都发一次 GetValue。
+	cachedIOSVersion []int
+	// procIns 进程列表专用常驻会话（AppRunningProcesses 高频调用）。
+	procIns Instruments
 }
 
 func (d *device) GetLockdown() (lockdown *lockdown, err error) {
-	_, err = d.lockdownService()
-	if err != nil {
-		d.lockdown = nil
-		return
+	if _, err = d.lockdownService(); err != nil {
+		return nil, err
 	}
 	return d.lockdown, nil
 }
@@ -68,19 +74,39 @@ func (d *device) InstrumentsService() (instruments Instruments, err error) {
 	return d.instrumentsService()
 }
 
+// Close 释放设备持有的连接（lockdown 隧道、iOS 17+ RSD 会话）。
+// Device 本身不缓存 Instruments 会话，那些由调用方 Close。
+func (d *device) Close() {
+	if d.procIns != nil {
+		d.procIns.Close()
+		d.procIns = nil
+	}
+	d.InvalidateLockdown()
+	if d.ios17Session != nil {
+		_ = d.ios17Session.Close()
+		d.ios17Session = nil
+	}
+}
+
 func (d *device) usesIOS17Instruments() bool {
 	if d.ios17Session != nil {
 		return true
 	}
-	ld, err := d.GetLockdown()
-	if err != nil {
-		return false
+	if len(d.cachedIOSVersion) == 0 {
+		ld, err := d.GetLockdown()
+		if err != nil {
+			return false
+		}
+		ver, err := ld._getProductVersion()
+		if err != nil || len(ver) == 0 {
+			return false
+		}
+		ld.mu.Lock()
+		ld.iOSVersion = ver
+		ld.mu.Unlock()
+		d.cachedIOSVersion = ver
 	}
-	ver, err := ld._getProductVersion()
-	if err != nil || len(ver) == 0 {
-		return false
-	}
-	return DeviceVersion(ver...) >= DeviceVersion(17, 0, 0)
+	return DeviceVersion(d.cachedIOSVersion...) >= DeviceVersion(17, 0, 0)
 }
 
 // PrepareIOS17 mounts Personalized DDI if needed, starts an RSD tunnel, and stores the session.
@@ -265,20 +291,74 @@ func (d *device) DeletePairRecord() (err error) {
 
 var ldLock sync.Mutex
 
+// lockdownService 复用已建立的 lockdown 连接。
+//
+// 旧实现每次调用都 NewConnect 一条新的 usbmux 隧道并覆盖 d.lockdownClient，
+// 旧连接从不 Close：InstrumentsService / AppRunningProcesses 每秒一次等于每秒漏一条隧道，
+// 累积到 usbmuxd/设备上限后所有新服务连接写包直接 broken pipe（表现为「设备还在，但什么都采不到」）。
 func (d *device) lockdownService() (lockdown Lockdown, err error) { //modified
 	ldLock.Lock()
 	defer ldLock.Unlock()
+	if d.lockdown != nil && d.lockdownClient != nil {
+		return d.lockdown, nil
+	}
+	d.closeLockdownLocked()
 	var innerConn InnerConn
 	if innerConn, err = d.NewConnect(LockdownPort, 0); err != nil {
 		return nil, err
 	}
 	d.lockdownClient = libimobiledevice.NewLockdownClient(innerConn)
 	d.lockdown = newLockdown(d)
-	if _, err = d.lockdown._getProductVersion(); err != nil {
-		return
+	version, verr := d.lockdown._getProductVersion()
+	if verr != nil {
+		d.closeLockdownLocked()
+		return nil, verr
 	}
+	d.lockdown.iOSVersion = version
+	d.cachedIOSVersion = version
 	lockdown = d.lockdown
 	return
+}
+
+// closeLockdownLocked 关闭并丢弃当前 lockdown 连接，调用方需持有 ldLock。
+func (d *device) closeLockdownLocked() {
+	if d.lockdownClient != nil {
+		d.lockdownClient.Close()
+	}
+	d.lockdownClient = nil
+	d.lockdown = nil
+}
+
+// InvalidateLockdown 主动丢弃 lockdown 连接（连接级错误后调用），下次服务调用会重建。
+func (d *device) InvalidateLockdown() {
+	ldLock.Lock()
+	defer ldLock.Unlock()
+	d.closeLockdownLocked()
+}
+
+// isConnError 判断是否为「连接已坏」级错误，这类错误重连即可恢复，不是设备/权限问题。
+func isConnError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, key := range []string{
+		"broken pipe",
+		"use of closed network connection",
+		"connection reset",
+		"connection refused",
+		"not connected",
+		"no route to host",
+		"eof",
+		"i/o timeout",
+		"timed out",
+		"bad file descriptor",
+	} {
+		if strings.Contains(msg, key) {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *device) QueryType() (LockdownType, error) {
@@ -289,6 +369,22 @@ func (d *device) QueryType() (LockdownType, error) {
 }
 
 func (d *device) GetValue(domain, key string) (v interface{}, err error) {
+	// lockdown session 结束后设备会关隧道，复用会 EOF/broken pipe：连接级错误重连再来一次。
+	for attempt := 0; attempt < 2; attempt++ {
+		v, err = d.getValueOnce(domain, key)
+		if err == nil {
+			return v, nil
+		}
+		if attempt == 0 && isConnError(err) {
+			d.InvalidateLockdown()
+			continue
+		}
+		return nil, err
+	}
+	return nil, err
+}
+
+func (d *device) getValueOnce(domain, key string) (v interface{}, err error) {
 	if _, err = d.lockdownService(); err != nil {
 		return nil, err
 	}
@@ -506,11 +602,27 @@ func (d *device) instrumentsService() (instruments Instruments, err error) {
 	if d.usesIOS17Instruments() {
 		return d.instrumentsServiceIOS17()
 	}
-	if _, err = d.lockdownService(); err != nil {
+	// 连接级失败（设备重插、usbmuxd 回收隧道）丢一次连接重建即可恢复，
+	// 不把 broken pipe 直接抛给业务层。
+	for attempt := 0; attempt < 2; attempt++ {
+		if _, err = d.lockdownService(); err != nil {
+			if attempt == 0 && isConnError(err) {
+				d.InvalidateLockdown()
+				continue
+			}
+			return nil, err
+		}
+		instruments, err = d.lockdown.InstrumentsService()
+		if err == nil {
+			return instruments, nil
+		}
+		if attempt == 0 && isConnError(err) {
+			d.InvalidateLockdown()
+			continue
+		}
 		return nil, err
 	}
-	instruments, err = d.lockdown.InstrumentsService()
-	return
+	return nil, err
 }
 
 func (d *device) AppLaunch(bundleID string, opts ...AppLaunchOption) (pid int, err error) {
@@ -531,17 +643,35 @@ func (d *device) AppKill(pid int) (err error) {
 
 var appRunningProcessesMu sync.Mutex
 
+// AppRunningProcesses 复用一条常驻 Instruments 会话。
+//
+// 旧实现每次调用都新建 Instruments 并 Close：轮询进程存活时每秒一条，
+// 设备侧来不及回收，几分钟就把 usbmux 隧道/会话用满，之后所有请求（含流量、GPU）
+// 一律 broken pipe。这里改成「失败才重开」，把 churn 降到 0。
 func (d *device) AppRunningProcesses() (processes []Process, err error) {
 	// iOS 17+ RSD 隧道上并发 ConnectInstruments + runningProcesses 会互相拖死到 30s 超时。
 	appRunningProcessesMu.Lock()
 	defer appRunningProcessesMu.Unlock()
+
+	if d.procIns != nil {
+		if processes, err = d.procIns.AppRunningProcesses(); err == nil {
+			return processes, nil
+		}
+		d.procIns.Close()
+		d.procIns = nil
+	}
+
 	instruments, err := d.instrumentsService()
 	if err != nil {
 		return nil, err
 	}
-	// 每次新建连接：用完必须关，否则隧道上堆积半开 Instruments。
-	defer instruments.Close()
-	return instruments.AppRunningProcesses()
+	processes, err = instruments.AppRunningProcesses()
+	if err != nil {
+		instruments.Close()
+		return nil, err
+	}
+	d.procIns = instruments
+	return processes, nil
 }
 
 func (d *device) AppList(opts ...AppListOption) (apps []Application, err error) {
